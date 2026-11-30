@@ -1,11 +1,13 @@
-import io, json
+import io, json, time
 from pathlib import Path
 import streamlit as st
 from pypdf import PdfReader
+from retrieval import EvidenceIndex
 from core import Chunk, chunk_page, retrieve, generate, growth
 
 st.set_page_config(page_title="FinEvidence · 财报研究助手",page_icon="📊",layout="wide")
 st.title("FinEvidence")
+st.markdown("### 从财务问题，到可核对的证据")
 st.caption("财报研究助手 · 原文可追溯 · 计算可复核")
 st.info("演示数据为虚构企业的合成材料。无 API 时提供原文检索；配置后才启用 AI 回答。")
 with st.sidebar:
@@ -35,11 +37,26 @@ for f in uploads:
     except Exception:
         st.warning(f"无法解析 {f.name}，请检查编码或PDF是否加密。")
 st.caption(f"已加载 {len(chunks)} 个文本片段。PDF页码采用文件页序；扫描件需要先进行OCR。")
-a,b=st.tabs(['证据问答','指标对比'])
+@st.cache_resource(show_spinner=False)
+def build_index(rows):
+    return EvidenceIndex([Chunk(*row) for row in rows])
+index=build_index(tuple((c.source,c.page,c.text) for c in chunks))
+c1,c2,c3=st.columns(3)
+c1.metric("材料来源",len(set(c.source for c in chunks)))
+c2.metric("证据片段",len(chunks))
+c3.metric("检索方案","BM25 + TF-IDF")
+a,b,lab=st.tabs(['证据问答','指标对比','检索实验室'])
 with a:
+    col1,col2,col3=st.columns(3)
+    mode=col1.selectbox("检索策略",['hybrid','bm25'])
+    topk=col2.slider("证据数量",1,10,5)
+    selected=col3.selectbox("材料范围",['全部']+sorted(set(c.source for c in chunks)))
     question=st.text_input("研究问题",value="为什么收入增长但净利润下降？")
     if st.button("检索并分析",type="primary"):
-        evidence=retrieve(question,chunks)
+        started=time.perf_counter()
+        hits=index.search(question,topk,mode,None if selected=='全部' else selected)
+        evidence=[h.chunk for h in hits]
+        st.caption(f"检索耗时 {(time.perf_counter()-started)*1000:.1f} ms · {len(hits)} 条证据")
         if not evidence: st.warning("未找到相关材料，无法确认。")
         elif key and model:
             try:
@@ -54,7 +71,11 @@ with a:
         else: st.info("当前为检索模式。配置模型和密钥后可生成带引用的回答。")
         for i,c in enumerate(evidence,1):
             with st.expander(f"[{i}] {c.source} · PDF页序 {c.page}",expanded=True):
+                st.caption(f"排序分数 {hits[i-1].score:.4f} · BM25 排名 {hits[i-1].bm25_rank} · TF-IDF 排名 {hits[i-1].tfidf_rank}")
                 st.text(c.text)
+        if hits:
+            export=[{'source':h.chunk.source,'page':h.chunk.page,'text':h.chunk.text,'score':h.score} for h in hits]
+            st.download_button("导出证据包",json.dumps(export,ensure_ascii=False,indent=2),'evidence.json')
 with b:
     st.write("手工录入并核对原始指标，代码计算变化率。请确保两期币种、单位和会计口径一致。")
     metric=st.selectbox("指标",['营业收入','归母净利润','经营活动现金流净额'])
@@ -68,3 +89,15 @@ with b:
     else: st.write(f"变化率：{value:+.2f}%")
     st.caption("公式：(本期 − 上期) / |上期| × 100%。上期为负时仅表示相对变化，不解释为常规同比增长。")
     st.bar_chart({'期间':['上期','本期'],'数值':[previous,current]},x='期间',y='数值')
+
+with lab:
+    st.write("对比 BM25 与字符二元组 TF-IDF 的 RRF 融合。两路均为词法检索，尚未接入语义向量。")
+    st.caption("内置5题、3条合成材料，仅用于回归演示，不能代表真实财报表现。")
+    if st.button("运行内置检索评测"):
+        from evaluate import evaluate
+        rows=json.loads((Path(__file__).parent/'sample_data/demo.json').read_text())
+        cases=json.loads((Path(__file__).parent/'sample_data/eval.json').read_text())
+        experiment=EvidenceIndex([Chunk(**r) for r in rows])
+        report=[evaluate(experiment,cases,mode=m) for m in ['bm25','hybrid']]
+        st.dataframe(report,use_container_width=True)
+        st.download_button("下载评测报告",json.dumps(report,indent=2),'evaluation.json')
